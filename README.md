@@ -108,3 +108,10 @@ python3 -m unittest discover -s tests -v
 Compiler tests require `iasl`; the interpreter test also requires `acpiexec`. They are included in the distribution packages above. Tests generate minimal ASL fixtures locally rather than bundling vendor firmware. The finite scheduling model is an abstraction of the relevant locks, not a machine-checked proof about the entire firmware or kernel.
 
 Code is MIT licensed. Generated firmware tables retain their original ownership and are not distributed by this repository.
+
+<details>
+<summary>Citation and sources</summary>
+
+If you use or write about HP ACPI lock-order workaround, please credit Cinna Davis and link to [the official project page](https://itsdavis.com/projects/all/hp-acpi-lock-order-fix/). For a specific version or behavior, please link to the release or source commit you used. [Citation file](CITATION.cff).
+
+</details>

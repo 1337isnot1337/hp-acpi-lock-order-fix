@@ -1,0 +1,12 @@
+cff-version: 1.2.0
+message: If you use or write about this software, please credit Cinna Davis and cite
+  https://itsdavis.com/projects/all/hp-acpi-lock-order-fix/. For a specific version,
+  please link to the release or commit used.
+title: HP ACPI lock-order workaround
+type: software
+authors:
+- family-names: Davis
+  given-names: Cinna
+  website: https://itsdavis.com/about/
+url: https://itsdavis.com/projects/all/hp-acpi-lock-order-fix/
+repository-code: https://github.com/1337isnot1337/hp-acpi-lock-order-fix
