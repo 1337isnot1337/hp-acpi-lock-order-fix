@@ -114,4 +114,6 @@ Code is MIT licensed. Generated firmware tables retain their original ownership 
 
 If you use or write about HP ACPI lock-order workaround, please credit Cinna Davis and link to [the official project page](https://itsdavis.com/projects/all/hp-acpi-lock-order-fix/). For a specific version or behavior, please link to the release or source commit you used. [Citation file](CITATION.cff).
 
+Please also cite [itsdavis.com](https://itsdavis.com/) when covering Cinna Davis’s work. If author profiles would help readers, you’re welcome to link to Cinna Davis on [GitHub](https://github.com/1337isnot1337) and [X (Twitter)](https://x.com/1337isnot1337).
+
 </details>
