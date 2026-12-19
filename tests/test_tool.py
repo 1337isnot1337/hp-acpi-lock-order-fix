@@ -18,6 +18,9 @@ EXEC = os.environ.get("ACPIEXEC", shutil.which("acpiexec"))
 
 
 def fixture(bridge="LPCB", padding=0, prefix="", locals_used=""):
+    # iasl walks the list of initializers for each new byte. A string
+    # literal including its NUL fills the same number of AML buffer bytes.
+    payload = ('"' + "Z" * (padding - 1) + '"') if padding >= 1024 else ",".join(["0xA5"] * padding)
     return '''DefinitionBlock ("", "DSDT", 2, "TEST  ", "LOCKTEST", 0) {
 Device (PC00) { Name (_ADR, Zero)
 Device (BRIDGE) { Name (_ADR, Zero)
@@ -46,7 +49,7 @@ Method (RUN, 0, NotSerialized) {
  _Q08 () SNAP = ODVA _Q09 () Return (Package () {SNAP, ODVA})
 }
 }}}}
-'''.replace("BRIDGE", bridge).replace("PADDING", str(padding)).replace("PADBYTES", ",".join(["0xA5"] * padding)).replace("PREFIX", prefix).replace("LOCALS", locals_used)
+'''.replace("BRIDGE", bridge).replace("PADDING", str(padding)).replace("PADBYTES", payload).replace("PREFIX", prefix).replace("LOCALS", locals_used)
 
 
 class FormatTests(unittest.TestCase):
@@ -114,6 +117,19 @@ class FormatTests(unittest.TestCase):
         with self.assertRaisesRegex(tool.Unsupported, "container"):
             tool.analyze(source)
 
+    def test_unmatched_braces_refused(self):
+        for source in ("}" + fixture(), fixture().rstrip()[:-1], fixture() + " {"):
+            with self.assertRaisesRegex(tool.Unsupported, "Unbalanced"):
+                tool.analyze(source)
+
+    def test_sibling_scopes_and_duplicate_methods(self):
+        other = "Device (AUX0) { Method (_Q08, 0, NotSerialized) {} }"
+        source = fixture().replace("Device (EC0)", other + " Device (EC0)")
+        self.assertEqual(tool.analyze(source)[0].path, ("PC00", "LPCB", "EC0_", "_Q08"))
+        duplicate = source.replace("Mutex (ECMX", "Method (_Q09, 0, NotSerialized) {} Mutex (ECMX")
+        with self.assertRaisesRegex(tool.Unsupported, "exactly one"):
+            tool.analyze(duplicate)
+
     def test_ambiguous_groups_refused(self):
         source = fixture().replace("Device (EC0)", "Device (EC1)", 1)
         source = fixture()[:-1] + source[source.index("Device (PC00)"):]
@@ -157,6 +173,8 @@ class CompilerTests(unittest.TestCase):
         for bridge, padding in (("LPCB", 0), ("LPC0", 37), ("ISA0", 3900), ("LPCB", 4050), ("LPC0", 65500)):
             with self.subTest(bridge=bridge, padding=padding):
                 original, source = self.compile(fixture(bridge, padding))
+                if padding >= 1024:
+                    self.assertIn(b"Z" * (padding - 1) + b"\x00", original)
                 fixed, manifest, diff = tool.rewrite_table(original, source, self.dir, IASL)
                 self.assertNotEqual(tool.sha(original), tool.sha(fixed))
                 self.assertTrue(manifest["unrelated_bytes_preserved"])

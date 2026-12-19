@@ -42,7 +42,11 @@ def validate_table(data):
 def mask_noncode(source):
     """Hide comments/strings while preserving character positions and newlines."""
     token = r'"(?:\\.|[^"\\])*"|/\*[\s\S]*?\*/|//[^\n]*'
-    return re.sub(token, lambda m: re.sub(r"[^\n]", " ", m[0]), source)
+
+    def blank(match):
+        return "\n".join(" " * len(line) for line in match[0].split("\n"))
+
+    return re.sub(token, blank, source)
 
 
 def matching(mask, start, opening="(", closing=")"):
@@ -85,25 +89,42 @@ class Node:
     end: int
     parents: list
     path: tuple
+    depth: int = 0
 
 
 def parse_nodes(source):
     mask = mask_noncode(source)
-    nodes = []
-    pattern = r"\b(DefinitionBlock|Scope|Device|Method|Processor|PowerResource|ThermalZone)\s*\("
+    # Include anonymous blocks (If, Buffer, etc.) so a hidden container
+    # around either method still fails the package-length safety check.
+    depth = 0
+    nodes, active = [], []
+    pattern = r"\b(DefinitionBlock|Scope|Device|Method|Processor|PowerResource|ThermalZone)\s*\(|[{}]"
     for m in re.finditer(pattern, mask):
+        if m[0] == "{":
+            depth += 1
+            continue
+        if m[0] == "}":
+            depth -= 1
+            require(depth >= 0, "Unbalanced disassembly")
+            if active and active[-1].depth == depth:
+                active.pop().end = m.end()
+            continue
         paren = mask.index("(", m.start())
         close = matching(mask, paren)
         brace = close + 1
         while brace < len(mask) and mask[brace].isspace():
             brace += 1
         require(brace < len(mask) and mask[brace] == "{", "Expected declaration body")
-        end = matching(mask, brace, "{", "}") + 1
+        require(not active or active[-1].brace < m.start(), "Overlapping declarations")
+        require("{" not in mask[paren:close] and "}" not in mask[paren:close], "Unexpected declaration arguments")
         args = [s.strip() for s in source[paren + 1:close].split(",")]
-        parents = [n for n in nodes if n.brace < m.start() < end <= n.end]
+        parents = active.copy()
         parent_path = parents[-1].path if parents else ()
         path = () if m[1] == "DefinitionBlock" else resolve(args[0], parent_path)
-        nodes.append(Node(m[1], args[0], args, m.start(), brace, end, parents, path))
+        node = Node(m[1], args[0], args, m.start(), brace, 0, parents, path, depth)
+        nodes.append(node)
+        active.append(node)
+    require(depth == 0 and not active, "Unbalanced disassembly")
     return mask, nodes
 
 
@@ -190,23 +211,26 @@ def locate(data, node):
 
 def analyze(source):
     mask, nodes = parse_nodes(source)
-    methods = {name: [n for n in nodes if n.kind == "Method" and n.path[-1] == name]
-               for name in ("_Q08", "_Q09", "GBAP")}
-    triples = [(a, b, g) for a in methods["_Q08"] for b in methods["_Q09"] for g in methods["GBAP"]
-               if a.path[:-1] == b.path[:-1] == g.path[:-1]]
-    require(len(triples) == 1, "Need exactly one _Q08/_Q09/GBAP group in the same scope")
-    q08, q09, gbap = triples[0]
+    names = ("_Q08", "_Q09", "GBAP")
+    scopes = {}
+    for node in nodes:
+        if node.kind == "Method" and node.path and node.path[-1] in names:
+            scope = scopes.setdefault(node.path[:-1], {})
+            scope.setdefault(node.path[-1], []).append(node)
+    groups = [s for s in scopes.values() if len(s) == len(names)]
+    require(len(groups) == 1 and all(len(v) == 1 for v in groups[0].values()),
+            "Need exactly one _Q08/_Q09/GBAP group in the same scope")
+    q08, q09, gbap = (groups[0][name][0] for name in names)
     for q in (q08, q09):
         require(len(q.args) == 3 and q.args[1:] == ["0", "NotSerialized"], "Unexpected query signature")
         # No hidden If/Else/Buffer packages may surround a declaration we resize.
-        braces = [i for i, c in enumerate(mask[:q.start]) if c == "{" and matching(mask, i, "{", "}") >= q.end - 1]
-        require(set(braces) == {p.brace for p in q.parents}, "Conditional or unsupported declaration container")
+        require(q.depth == len(q.parents), "Conditional or unsupported declaration container")
     require(len(gbap.args) == 3 and gbap.args[1:] == ["0", "Serialized"], "GBAP must be a zero-argument Serialized method")
     require(re.search(r"Acquire\s*\(\s*ECMX\s*,\s*0xFFFF\s*\)", mask[gbap.brace:gbap.end]), "GBAP does not acquire ECMX")
     changed = {}
     for q in (q08, q09):
         text = source[q.start:q.end]
-        masked = mask_noncode(text)
+        masked = mask[q.start:q.end]
         if q is q08:
             pattern = r"Acquire\s*\(\s*ECMX\s*,\s*0xFFFF\s*\)\s*If\s*\(\s*\(\s*GBAP\s*\(\s*\)\s*==\s*One\s*\)\s*\)"
             locals_used = set(re.findall(r"\bLocal[0-7]\b", masked))
@@ -223,7 +247,7 @@ def analyze(source):
         require([(x[1], x[2].strip()) for x in locks] == [("Acquire", "ECMX"), ("Release", "ECMX")],
                 q.name + " has additional or unsupported explicit locking")
         require(locks[0].start() == m.start(), "Rewrite does not begin at the only lock acquisition")
-        require(sum(c == "{" for c in masked[:m.start()]) - sum(c == "}" for c in masked[:m.start()]) == 1,
+        require(masked.count("{", 0, m.start()) - masked.count("}", 0, m.start()) == 1,
                 "Conditional lock sequence requires manual review")
         critical_calls = list(re.finditer(r"\bGBAP\s*\(\s*\)", masked[locks[0].end():locks[1].start()]))
         require(len(critical_calls) == 1, "Additional GBAP call under ECMX requires manual review")
@@ -410,8 +434,8 @@ def main(argv=None):
         with tempfile.TemporaryDirectory(prefix="acpi-lock-order-") as tmp:
             directory = Path(tmp)
             source = disassemble(original, directory, "DSDT", iasl)
-            q08, q09, _ = analyze(source)
             if args.command == "inspect":
+                q08, q09, _ = analyze(source)
                 print(json.dumps({"recognized": True, "original_sha256": sha(original),
                                   "scope": path_text(q08.path[:-1]), "methods": [path_text(q.path) for q in (q08, q09)],
                                   "build_validation_required": True}, indent=2))
