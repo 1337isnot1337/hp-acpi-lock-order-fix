@@ -44,5 +44,24 @@
     "sequential_cases_per_version": 256,
     "hardware_boot_tested": false,
     "long_term_prevention_established": false
+  },
+  "optional_reader_update": {
+    "date": "2026-12-25",
+    "methods": [
+      "GFVE",
+      "EC19"
+    ],
+    "modified_method_flag_bits": 2,
+    "ssdt_unchanged": true,
+    "tables_scanned": 38,
+    "method_declarations": 3609,
+    "unresolved_call_sites": 443,
+    "candidate_pairs_before": 2,
+    "candidate_pairs_after": 0,
+    "stress_threads": 8,
+    "stress_iterations_each": 200,
+    "reads_checked": 9600,
+    "mismatches": 0,
+    "hardware_boot_tested": false
   }
 }

@@ -371,7 +371,43 @@ def rewrite_table(original, source, directory, iasl):
     return rewrite_methods(original, source, directory, iasl, queries, changed)
 
 
-def rewrite_methods(original, source, directory, iasl, queries, changed):
+# Digests cover whole MethodOps, including the declaration, flags and body.
+# These two reviewed accessors use no shared scratch objects and keep
+# all hardware reads under ECMX. Never apply this to arbitrary methods.
+READERS = {
+    ("_TZ_", "GFVE"): (1, "7181f171d65a6d271f0f2ee0e4206f664ab83534ccdb0d66b5816ca5359fe33a"),
+    ("_SB_", "PC00", "LPCB", "EC0_", "EC19"): (0, "9a47df158344078137c4eb6c5af1b8519d39311135934904a15d64c9c5179138"),
+}
+
+
+def reader_edits(original, source, queries, directory, iasl):
+    require(original[10:24] == b"HPQOEM8B63    " and queries[0].path[:-1] == ("_SB_", "PC00", "LPCB", "EC0_"),
+            "Reader hardening requires the reviewed HP 8B63 layout")
+    _, nodes = parse_nodes(source)
+    results = []
+    for path, (argc, digest) in READERS.items():
+        matches = [n for n in nodes if n.kind == "Method" and n.path == path]
+        require(len(matches) == 1, "Missing or ambiguous reader " + path_text(path))
+        node = matches[0]
+        require(node.depth == len(node.parents) and node.args == [path[-1], str(argc), "Serialized"],
+                "Unexpected reader signature or container")
+        start, end, pos, width = locate(original, node)[-1]
+        raw = original[start:end]
+        _, flag = read_name(original, pos + width)
+        require(sha(raw) == digest and original[flag] == (argc | 8),
+                "Unreviewed reader bytecode for " + path_text(path))
+        before = source[node.start:node.end]
+        after = before.replace("Serialized", "NotSerialized", 1)
+        expected = bytearray(raw)
+        expected[flag - start] = argc
+        for suffix, text, target in (("-original", before, raw), ("-fixed", after, expected)):
+            aml, _ = compile_methods({node.name: text}, [node], directory, node.name + suffix, iasl)
+            require(single_method(aml, node.name) == target, "Reader does not reproduce exact AML " + node.name)
+        results.append((node, after, flag, argc, len(raw)))
+    return results
+
+
+def rewrite_methods(original, source, directory, iasl, queries, changed, readers=()):
     signature = original[:4]
     label = signature.decode("ascii")
     require(struct.unpack_from("<I", original, 24)[0] < 0xFFFFFFFF, "OEM revision cannot be incremented")
@@ -387,6 +423,13 @@ def rewrite_methods(original, source, directory, iasl, queries, changed):
         edits.append((start, end, replacement))
         containers.update({x[0]: x for x in chain[:-1]})
         method_report.append({"path": path_text(q.path), "old_size": end - start, "new_size": len(replacement), "baseline_roundtrip_exact": True})
+    # These fixed-width edits never resize any package.
+    changed = dict(changed)
+    for node, text, flag, argc, size in readers:
+        edits.append((flag, flag + 1, bytes([argc])))
+        changed[node.name] = text
+        method_report.append({"path": path_text(node.path), "old_size": size, "new_size": size,
+                              "baseline_roundtrip_exact": True, "change": "clear Serialized bit only"})
     for start, end, pkg_pos, width in sorted(containers.values(), key=lambda x: x[1] - x[0]):
         old_length, _ = read_pkg(original, pkg_pos)
         delta = sum(len(data) - (b - a) for a, b, data in edits if start < a < b <= end)
@@ -412,7 +455,7 @@ def rewrite_methods(original, source, directory, iasl, queries, changed):
     reverse[:36] = original[:36]
     require(reverse == original, "Reverse reconstruction failed")
     expected = source
-    for q in sorted(queries, key=lambda n: n.start, reverse=True):
+    for q in sorted([*queries, *(r[0] for r in readers)], key=lambda n: n.start, reverse=True):
         expected = expected[:q.start] + changed[q.name] + expected[q.end:]
     expected = re.sub(r'(DefinitionBlock\s*\([^\n]*,\s*)0x[0-9A-Fa-f]+(\))',
                       lambda m: m[1] + f"0x{revision:08X}" + m[2], expected, count=1)
@@ -494,6 +537,9 @@ def main(argv=None):
         sub = commands.add_parser(name)
         sub.add_argument("--input", required=True, type=Path, help="A single raw DSDT .aml file")
         sub.add_argument("--ssdt", type=Path, help="Matching raw DptfTb / DptfTabl SSDT with ODVP")
+        if name != "verify":
+            sub.add_argument("--harden-readers", action="store_true",
+                             help="Also remove redundant method locks on two exact HP 8B63 readers")
         if name == "build":
             sub.add_argument("--output", required=True, type=Path, help="New private output directory; must not exist")
         if name == "verify":
@@ -524,14 +570,19 @@ def main(argv=None):
             directory = Path(tmp)
             source = disassemble(original, directory, "DSDT", iasl)
             (queries, edits), companion = paired_inputs(source, ssdt, directory, iasl)
+            readers = ()
+            if args.harden_readers:
+                require(companion is not None, "Reader hardening requires a paired build")
+                readers = reader_edits(original, source, queries, directory, iasl)
             if args.command == "inspect":
-                methods = [*queries, companion[1]] if companion else queries
+                methods = [*queries, companion[1]] if companion else list(queries)
+                methods.extend(r[0] for r in readers)
                 print(json.dumps({"recognized": True, "original_sha256": sha(original),
                                   "ssdt_sha256": sha(ssdt) if ssdt else None,
                                   "scope": path_text(queries[0].path[:-1]), "methods": [path_text(q.path) for q in methods],
                                   "build_validation_required": True}, indent=2))
                 return 0
-            fixed, manifest, diff = rewrite_methods(original, source, directory, iasl, queries, edits)
+            fixed, manifest, diff = rewrite_methods(original, source, directory, iasl, queries, edits, readers)
             fixed_ssdt = None
             if companion:
                 dptf, node, changed = companion

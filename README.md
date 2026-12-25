@@ -30,6 +30,20 @@ If the DSDT references `ODVP`, the builder requires a matching SSDT. It moves th
 
 For each table the original methods must compile to the exact input bytes. The builder checks the full corrected disassembly against the intended edits and refuses unsupported layouts. A DSDT without an `ODVP` reference can still use the single-table workflow.
 
+## Check other lock orders
+
+Run the audit on private `iasl` disassemblies of the DSDT and the SSDTs from the same boot. Include dynamic tables if available. Use a directory containing just the tables you want to compare, with one version per table.
+
+```bash
+python3 audit_locks.py "$HOME/acpi-lock-order-dsl/"*.dsl
+```
+
+The JSON lists lock orders that participate in cycles, sample call chains, duplicate paths and unresolved names. It can flag a pair whose callers cannot run concurrently. It can also miss runtime behavior, indirect references and branch-dependent acquisitions. Keep the output private.
+
+On HP 8B63, `GTMD` calls the serialized fan reader `GFVE` while holding `ECMX`. A separate WMI path can enter the reader first. A second candidate, battery reader `EC19`, has no known independent firmware caller. Neither was the cause of the captured battery deadlock.
+
+For the reviewed HP 8B63 layout, `--harden-readers` is an **optional experiment** on the paired `inspect` and `build` commands. It removes the extra method lock from these two exact readers. Their existing controller locks, region checks and register accesses stay in place. The builder refuses changes in either input method. This option has passed emulator tests only. Keep the previous entry available and check fan readings and battery behavior after boot and resume.
+
 ## Requirements
 
 - Linux, Python 3.10 or newer, and ACPICA's `iasl` compiler/disassembler.

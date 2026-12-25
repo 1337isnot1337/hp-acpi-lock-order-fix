@@ -10,7 +10,33 @@ The DSDT releases its own lock before it calls `ODVP`. The second acquisition oc
 
 A review of 38 separately disassembled tables counted 3,609 method declarations and 117 explicit `ECMX` acquire/release spans in 100 methods. A namespace-based call scan and a broader name-reference scan found one remaining route from those spans to `GBAP` or `ODVP`, the `ODVP → GBAP` call. Neither scan found one after the swap. Some tables define duplicate names when loaded together in the disassembler. These scans cannot establish the paths taken at runtime or rule out dynamic references.
 
-Two other patterns merit separate investigation. `GTMD` can call serialized `GFVE` under `ECMX`, and `GFVE` can acquire that mutex. Both observed callers of serialized `EC19` already hold the mutex, so an independent entry path there is unclear. Neither method participated in the observed cycle. This update leaves them unchanged.
+### Follow-up across all named locks
+
+The public `audit_locks.py` scan over the same 38 disassemblies produced the following results. Each candidate below has two opposite lock orders. Multiple call sites can share one order.
+
+| Input | Distinct order edges | Candidate pairs with ECMX |
+| --- | ---: | --- |
+| November DSDT and original SSDTs | 5,486 | GBAP, GFVE, EC19 |
+| Paired DSDT and DptfTabl | 5,484 | GFVE, EC19 |
+| Paired build with `--harden-readers` | 5,470 | None found |
+
+The scan follows named calls across tables, counts a serialized method as an implicit lock and tracks explicit mutexes in source order. It reports candidate edges on cycles of any length. It merges duplicate definitions and treats early unlocks followed by a return and a later unlock as alternative exits. It does not model all branches, aliases, dynamic names, timeouts, implicit field locks or OS entry paths. The results cannot establish deadlock freedom.
+
+There were five duplicate method paths and 443 unresolved call-like references, including predefined names and optional external references. Two were directly inside explicit lock spans, both conditional calls to `\_GPE.DTIN` under `OSUM`. The target was absent from the observed runtime namespace. Two warnings for `BTMX` came from separate release branches in `UPAD` and `GBAP`. A broader scan using only the last name segment for unresolved calls also paired two storage `_DSM` methods. Their actual destinations were different paths, absent on this boot.
+
+A separate private check used live ACPICA method flags, including automatic serialization, and projected the proposed edits onto them. Of 2,731 live method paths, 2,730 matched source declarations. The other was the built-in `_OSI`. The same three, two and zero candidate pairs appeared. The projected flags still need checking on a real boot.
+
+### Why the optional changes are narrow
+
+- The two calls to `GFVE (2)` inside `GTMD` run under `ECMX`. The other entry via `WMIS.WQBI → _TZ.WQBI → GFVE` can approach those locks in reverse order. The second WMI device was present with no driver bound. The cycle is plausible, with no live hang attributed to it.
+- Both firmware callers of `EC19` (`BTST` and `GBTI`) hold `ECMX` before calling. Two such callers cannot reproduce the cycle in the model. The change covers a hypothetical independent caller. Moving the read out of that region would risk reading the wrong selected battery.
+- These two readers have no shared scratch named objects and make no writes to sensor fields. The builder checks the board header, namespace, signatures and exact original MethodOp digests. It recompiles each original and proposed method and requires only bit 3 of its flags to change. Relative to the paired build, only those two bits and the DSDT checksum changed. The SSDT was identical.
+- The `GFVE` region check still precedes its mutex acquisition. Overlapping calls can now reach that check earlier. The emulator cannot establish behavior during a real region disconnect. Neither the sensor selection logic nor fan control policy was edited.
+- `SSCC` has an early return before a release. `GSCC` and `SSCC` also use finite waits without testing the return value. These deserve separate review of the caller's error contract. They did not form a reverse lock order in this scan. The patch leaves these configuration methods unchanged.
+
+The ACPICA 20230628 harness matched both changed readers byte for byte. Eight threads each completed 200 iterations with three direct and three nested reads, for 9,600 checked reads and zero mismatches. Separate tests covered an unavailable controller region and invalid fan selection. The finite model reproduced the mixed-entry lock cycle and the absence of that cycle when both callers already own the controller lock.
+
+Method serialization is described at https://uefi.org/specs/ACPI/6.5/19_ASL_Reference.html and implemented in ACPICA at https://github.com/torvalds/linux/blob/master/drivers/acpi/acpica/dsmethod.c. Thread cleanup is in https://github.com/torvalds/linux/blob/master/drivers/acpi/acpica/psparse.c.
 
 ### Paired build and replay
 
@@ -109,7 +135,7 @@ The host-specific `_Q08` uses `Local0`; the public builder uses a previously unu
 - A complete DSDT override carries platform data from its source firmware. Do not move generated tables between machines or reuse them after BIOS changes.
 - Incrementing the OEM revision can supersede a future vendor table. There is no pre-kernel firmware-version gate. Keep the override opt-in and remove it before a BIOS update.
 - No code forcibly unwinds an already-established kernel deadlock. An affected session needs recovery separately.
-- This correction addresses the observed `GBAP` inversion only. It does not modify the separately reported `GFVE` pattern or promise to fix unrelated ACPI hangs.
+- The original query correction addressed only `GBAP`. The optional reader changes above need separate hardware validation.
 - Unsupported layouts are intentionally rejected. No bypass of the checks is offered.
 
 See https://github.com/1337isnot1337/hp-acpi-lock-order-fix/blob/main/docs/BOOT-TEST.md for a staged physical-machine test and rollback procedure. Compatibility reports should clearly separate a recognized pattern, successful local build, successful boot and recurrence testing.

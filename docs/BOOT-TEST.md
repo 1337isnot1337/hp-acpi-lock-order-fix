@@ -12,6 +12,8 @@ The Linux kernel documents initrd table overrides at https://docs.kernel.org/adm
 4. Confirm `CONFIG_ACPI_TABLE_UPGRADE=y` and that your security configuration allows overrides. Do not weaken security controls just to try this tool.
 5. Add only a test entry. Do not change the default, kernel command line, root/encryption arguments or normal kernel/initramfs pairing.
 
+If you used `--harden-readers`, also check that only the `GFVE` and `EC19` method declarations change relative to the paired build. Keep the paired entry available. After verifying the live tables, compare fan and battery readings with the previous boot under ordinary use and again after resume. Return to the previous entry if readings stall or behavior changes.
+
 ## Limine
 
 Copy the archive to the same boot filesystem as your existing initramfs. Clone the existing Linux entry under a new name and insert the override as its **first** `module_path`. Keep all existing paths and command-line arguments from your own configuration.
