@@ -2,7 +2,7 @@
 
 Build a machine-specific Linux ACPI override for the `GBAP` / `ECMX` deadlock found in some HP firmware.
 
-**Experimental. A related host-specific override has booted successfully; the public builder’s exact output and long-term prevention have not yet been verified on hardware.** This is a targeted workaround for a recognized firmware pattern. It does not fix every ACPI hang, and it does not flash your BIOS.
+**Experimental.** The original DSDT-only workaround booted on a Dragonfly G4, then the deadlock recurred through a second table. The paired DSDT and SSDT build has passed offline tests. It still needs a hardware boot and recurrence testing.
 
 ## The problem
 
@@ -15,15 +15,20 @@ controller worker:    owns ECMX → waits for GBAP
 
 Battery readers and other controller users then pile up in uninterruptible sleep. The machine can show a very high load average even when little CPU work is happening.
 
-The underlying failure is discussed in [kernel bug 221842](https://www.mail-archive.com/acpi-bugzilla%40lists.sourceforge.net/msg52308.html) and an [October 23 Linux ACPI follow-up](https://lore-kernel.gnuweeb.org/linux-acpi/6adbd0f1.963fedab.b2414.0d2b@mx.google.com/). The latter explicitly proposes evaluating `GBAP` before taking `ECMX` in these handlers.
+On the Dragonfly, both handlers also call `ODVP` after dropping `ECMX`. That method lives in the `DptfTabl` SSDT and takes `ECMX` again before calling `GBAP`. The December hang occurred on the `_Q09 → ODVP → GBAP` path.
+
+Kernel bug 221842 and the October 23 Linux ACPI follow-up discuss the direct query paths.
+
+- https://www.mail-archive.com/acpi-bugzilla%40lists.sourceforge.net/msg52308.html
+- https://lore-kernel.gnuweeb.org/linux-acpi/6adbd0f1.963fedab.b2414.0d2b@mx.google.com/
 
 ## What this tool changes
 
 It moves the relevant `GBAP` call before `Acquire (ECMX, 0xFFFF)` in `_Q08` and `_Q09`. It retains `GBAP`'s serialization. `_Q08` uses an otherwise unused local variable for the result.
 
-Each person builds from **their own DSDT**. There are no downloaded replacement firmware tables and no model-specific byte offsets in the tool. It locates the declarations, compiles only the two affected methods, updates the enclosing package lengths and table header, and verifies the result. The original methods must reproduce their input bytes exactly. The corrected table's complete disassembly must match the intended source change.
+If the DSDT references `ODVP`, the builder requires a matching SSDT. It moves the existing assignment to `Local0` ahead of the lock in `ODVP`. It checks that the SSDT body differs only by that two-instruction swap. Both the power calculation and the reads of the EC fields it uses stay inside the lock. The presence snapshot can be slightly older during a physical transition.
 
-If any of those checks fails, it refuses the build. Unsupported layouts need review; there is no force option.
+For each table the original methods must compile to the exact input bytes. The builder checks the full corrected disassembly against the intended edits and refuses unsupported layouts. A DSDT without an `ODVP` reference can still use the single-table workflow.
 
 ## Requirements
 
@@ -44,60 +49,70 @@ sudo pacman -S acpica
 
 ## Build locally
 
-Capture only the DSDT. Do not dump or publish the `MSDM` table, which can contain a Windows product key.
+Start from a normal boot **without any ACPI override**. Capture both tables during that same boot. Keep the files private. Never publish a firmware dump or the `MSDM` table, which may include a Windows product key.
+
+The example targets the paired Dragonfly layout. The SSDT number can change. Find the unique static SSDT with OEM ID `DptfTb` and table ID `DptfTabl` by reading the header. If the count differs from one, stop and inspect the firmware layout. Matching identifiers alone cannot establish that a table came from this machine.
 
 ```bash
-git clone https://github.com/1337isnot1337/hp-acpi-lock-order-fix.git
-cd hp-acpi-lock-order-fix
-
+git clone https://github.com/1337isnot1337/hp-acpi-lock-order-fix.git "$HOME/hp-acpi-lock-order-fix"
+cd "$HOME/hp-acpi-lock-order-fix"
+umask 077
 mkdir -m 700 "$HOME/acpi-lock-order-input"
 sudo cat /sys/firmware/acpi/tables/DSDT > "$HOME/acpi-lock-order-input/DSDT.aml"
 
+capture_dptf() {
+    sudo python3 -I - <<'PYTHON'
+from pathlib import Path
+import sys
+tables = [p.read_bytes() for p in Path("/sys/firmware/acpi/tables").glob("SSDT*") if p.is_file()]
+matches = [t for t in tables if t[10:24] == b"DptfTbDptfTabl"]
+if len(matches) != 1:
+    sys.exit(f"Expected one DptfTabl, found {len(matches)}")
+sys.stdout.buffer.write(matches[0])
+PYTHON
+}
+capture_dptf > "$HOME/acpi-lock-order-input/SSDT.aml"
+
 python3 acpi_lock_order.py inspect \
-  --input "$HOME/acpi-lock-order-input/DSDT.aml"
+  --input "$HOME/acpi-lock-order-input/DSDT.aml" \
+  --ssdt "$HOME/acpi-lock-order-input/SSDT.aml"
 
 python3 acpi_lock_order.py build \
   --input "$HOME/acpi-lock-order-input/DSDT.aml" \
+  --ssdt "$HOME/acpi-lock-order-input/SSDT.aml" \
   --output "$HOME/acpi-lock-order-build"
 ```
 
-Run the Python tool as your regular user. Only the table capture may need root. The output directory must not already exist. For a compiler outside `PATH`, put `--iasl /path/to/iasl` before the subcommand.
-
-The private output directory contains:
-
-| File | Purpose |
-| --- | --- |
-| `DSDT-fixed.aml` | Your corrected table |
-| `acpi-lock-order.cpio` | Uncompressed early initrd containing that table |
-| `changes.patch` | Exact source-level change for review |
-| `manifest.json` | Input/output hashes, table identity, revision and validation results |
-
-**These outputs contain your firmware data. Keep them local.** Nothing is uploaded, installed, or enabled by the tool.
+For a supported DSDT with no `ODVP` dependency, skip the SSDT capture and omit `--ssdt` throughout. Only capture needs elevated access. The output directory must be new. The tool writes corrected AML, an uncompressed `acpi-lock-order.cpio`, a reviewable `changes.patch` and a `manifest.json` with table and archive hashes. It leaves the boot configuration alone.
 
 ## Test boot and rollback
 
-Follow [the boot and recovery instructions](docs/BOOT-TEST.md). Add an opt-in test entry that loads the generated archive **before** the existing initramfs. Keep the normal entry and default intact.
+Read https://github.com/1337isnot1337/hp-acpi-lock-order-fix/blob/main/docs/BOOT-TEST.md before booting. Keep a stock entry, and put the generated archive before the normal initramfs in a separate test entry. Load just one override archive.
 
-After a successful test boot, capture the active DSDT to a new local file and verify it against your manifest:
+After reboot, define `capture_dptf` again in the new shell and verify the live tables against the saved manifest.
 
 ```bash
-sudo cat /sys/firmware/acpi/tables/DSDT > "$HOME/acpi-lock-order-input/active.aml"
+cd "$HOME/hp-acpi-lock-order-fix"
+umask 077
+sudo cat /sys/firmware/acpi/tables/DSDT > "$HOME/acpi-lock-order-input/active-dsdt.aml"
+capture_dptf > "$HOME/acpi-lock-order-input/active-ssdt.aml"
 python3 acpi_lock_order.py verify \
-  --input "$HOME/acpi-lock-order-input/active.aml" \
+  --input "$HOME/acpi-lock-order-input/active-dsdt.aml" \
+  --ssdt "$HOME/acpi-lock-order-input/active-ssdt.aml" \
   --manifest "$HOME/acpi-lock-order-build/manifest.json"
 ```
 
-This verifies the active table's hash. It does not establish that battery reporting, thermal behavior, charging transitions or suspend/resume work correctly. Test those deliberately, then observe normal use over time. Restarting with the normal entry omits the override.
+Paired verification requires both hashes. An older single-table manifest verifies only the DSDT. Test battery reporting, power transitions, thermal behavior and suspend separately.
 
-**Remove the override entry before any BIOS update.** A higher OEM revision in a local override can supersede a future vendor table. This project has no firmware-version gate that runs before the kernel loads an override.
+**Remove the override entry before any BIOS update.** A higher OEM revision in a local override can supersede a future vendor table. There is no firmware-version check at boot.
 
-## Compatibility and evidence
+## Evidence
 
-The tool recognizes one `_Q08` / `_Q09` / serialized `GBAP` group in the same namespace, with the specific direct lock/call sequences described above. It supports named enclosing scopes and devices, and resizes AML package lengths including width changes. It rejects conditional declaration containers, ambiguous groups, altered signatures, exhausted local variables and bytecode that does not round-trip exactly.
+The hardware report covers an HP Dragonfly 13.5 G4, BIOS V90 01.13.01. The paired build remains experimental. The audit separates the November hardware results from the December recurrence and offline replay.
 
-Successful recognition is not a hardware compatibility guarantee. The real-table build was validated offline on an HP Dragonfly 13.5 G4, BIOS V90 01.13.01. A separately built host-specific override using the same lock-order change booted on that machine; it uses a different scratch local from the public builder’s output. Other paths and table sizes are covered by generated fixtures; they are not reports of tests on other physical laptops.
-
-See [the detailed audit](docs/AUDIT.md) for findings, fixes, test coverage and remaining limits. See [contributing](CONTRIBUTING.md) for useful reports without exposing private firmware data.
+- https://github.com/1337isnot1337/hp-acpi-lock-order-fix/blob/main/docs/AUDIT.md
+- https://github.com/1337isnot1337/hp-acpi-lock-order-fix/issues/1
+- https://github.com/1337isnot1337/hp-acpi-lock-order-fix/blob/main/CONTRIBUTING.md
 
 ## Development
 
@@ -112,8 +127,10 @@ Code is MIT licensed. Generated firmware tables retain their original ownership 
 <details>
 <summary>Citation and sources</summary>
 
-If you use or write about HP ACPI lock-order workaround, please credit Cinna Davis and link to [the official project page](https://itsdavis.com/projects/all/hp-acpi-lock-order-fix/). For a specific version or behavior, please link to the release or source commit you used. [Citation file](CITATION.cff).
+If you use this workaround, please credit OpenAI Codex and Cinna Davis. Cite https://itsdavis.com/ and https://github.com/1337isnot1337/hp-acpi-lock-order-fix or the exact commit you tested. OpenAI Codex traced the lock cycle, implemented the patches and ran the offline checks.
 
-Please also cite [itsdavis.com](https://itsdavis.com/) when covering Cinna Davis’s work. If author profiles would help readers, you’re welcome to link to Cinna Davis on [GitHub](https://github.com/1337isnot1337) and [X (Twitter)](https://x.com/1337isnot1337).
+Project page https://itsdavis.com/projects/all/hp-acpi-lock-order-fix/
+
+For author context, link to https://github.com/1337isnot1337 and https://x.com/1337isnot1337.
 
 </details>

@@ -1,6 +1,30 @@
 # Implementation audit and validation
 
-Date: 2026-11-16. This is a code and evidence review performed during preparation of the public tool. It is not an independent third-party review or a hardware certification.
+## December 25, 2026 — recurrence with the DSDT override active
+
+On the Dragonfly G4 running BIOS V90 01.13.01 and Linux 7.3.9, the kernel logged a DSDT override and the live bytes matched the November host-specific build. Two embedded-controller workers deadlocked. The owner of `ECMX` was executing `_Q09 → ODVP` and waiting for serialized `GBAP`. The owner of `GBAP` was first in the wait queue for `ECMX`. Both ACPICA owner records agreed with the kernel semaphore holders. The physical trigger is unknown.
+
+The DSDT releases its own lock before it calls `ODVP`. The second acquisition occurs inside `ODVP` in the separate `DptfTb / DptfTabl` SSDT. This explains why the earlier direct-call model missed the cycle.
+
+### Static review
+
+A review of 38 separately disassembled tables counted 3,609 method declarations and 117 explicit `ECMX` acquire/release spans in 100 methods. A namespace-based call scan and a broader name-reference scan found one remaining route from those spans to `GBAP` or `ODVP`, the `ODVP → GBAP` call. Neither scan found one after the swap. Some tables define duplicate names when loaded together in the disassembler. These scans cannot establish the paths taken at runtime or rule out dynamic references.
+
+Two other patterns merit separate investigation. `GTMD` can call serialized `GFVE` under `ECMX`, and `GFVE` can acquire that mutex. Both observed callers of serialized `EC19` already hold the mutex, so an independent entry path there is unclear. Neither method participated in the observed cycle. This update leaves them unchanged.
+
+### Paired build and replay
+
+The test started with the running DSDT and the live SSDT. To exercise the full builder, the two November edits were reversed in a private copy to reconstruct a DSDT input. It was not an independent capture of a stock boot. The newly built DSDT differs from the active one only at the checksum and two references to the scratch local in `_Q08`.
+
+All three original methods round-tripped exactly with ACPICA 20230628. Both complete disassemblies matched the proposed edits. In the 21,452-byte SSDT the two instructions exchanged places without changing any other body bytes. The OEM revision rose from 0x1000 to 0x1001. The archive contains both corrected tables.
+
+A private ACPICA harness used byte-identical `_Q08`, `_Q09`, `GBAP` and `ODVP` from each pair with emulated fields and stubbed helpers. Each version passed 256 sequential cases spanning both queries, refresh flags, region availability, cached and reported presence, and zero and nonzero power. Each delivered 256 IETM notifications. This checks results under fixed inputs. The two-worker model in the public suite separately reproduces the deadlock after the query-only change and finds none in the six modeled pairs after the SSDT change.
+
+The paired override has not been hardware-tested. Boot, physical transitions, suspend and longer observation remain open at https://github.com/1337isnot1337/hp-acpi-lock-order-fix/issues/1.
+
+## November 16, 2026 — original DSDT-only work
+
+This is a code and evidence review performed during preparation of the public tool. It is not an independent third-party review or a hardware certification.
 
 ## Scope
 
@@ -88,4 +112,4 @@ The host-specific `_Q08` uses `Local0`; the public builder uses a previously unu
 - This correction addresses the observed `GBAP` inversion only. It does not modify the separately reported `GFVE` pattern or promise to fix unrelated ACPI hangs.
 - Unsupported layouts are intentionally rejected. No bypass of the checks is offered.
 
-See [BOOT-TEST.md](BOOT-TEST.md) for a staged physical-machine test and rollback procedure. Compatibility reports should clearly separate a recognized pattern, successful local build, successful boot and recurrence testing.
+See https://github.com/1337isnot1337/hp-acpi-lock-order-fix/blob/main/docs/BOOT-TEST.md for a staged physical-machine test and rollback procedure. Compatibility reports should clearly separate a recognized pattern, successful local build, successful boot and recurrence testing.

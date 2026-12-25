@@ -32,9 +32,9 @@ def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def validate_table(data):
+def validate_table(data, signature=b"DSDT"):
     require(36 <= len(data) <= 16 * 1024 * 1024, "Invalid table size")
-    require(data[:4] == b"DSDT", "Input must be a single DSDT, not an acpidump or another table")
+    require(data[:4] == signature, "Expected a single raw " + signature.decode() + " table")
     require(struct.unpack_from("<I", data, 4)[0] == len(data), "Table length mismatch")
     require(sum(data) % 256 == 0, "Invalid ACPI checksum")
 
@@ -247,10 +247,12 @@ def analyze(source):
         require([(x[1], x[2].strip()) for x in locks] == [("Acquire", "ECMX"), ("Release", "ECMX")],
                 q.name + " has additional or unsupported explicit locking")
         require(locks[0].start() == m.start(), "Rewrite does not begin at the only lock acquisition")
-        require(masked.count("{", 0, m.start()) - masked.count("}", 0, m.start()) == 1,
-                "Conditional lock sequence requires manual review")
+        for lock in locks:
+            require(masked.count("{", 0, lock.start()) - masked.count("}", 0, lock.start()) == 1,
+                    "Conditional lock sequence requires manual review")
         critical_calls = list(re.finditer(r"\bGBAP\s*\(\s*\)", masked[locks[0].end():locks[1].start()]))
         require(len(critical_calls) == 1, "Additional GBAP call under ECMX requires manual review")
+        check_calls(masked[locks[0].end():locks[1].start()])
         line_start = text.rfind("\n", 0, m.start()) + 1
         indent = re.match(r"[ \t]*", text[line_start:m.start()])[0]
         require("/*" not in text[m.start():m.end()] and "//" not in text[m.start():m.end()], "Comments inside rewrite span require manual review")
@@ -259,6 +261,41 @@ def analyze(source):
         replacement = replacement.replace("\n                ", "\n" + indent)
         changed[q.name] = text[:m.start()] + replacement + text[m.end():]
     return q08, q09, changed
+
+
+def check_calls(critical):
+    calls = re.findall(r"\b([A-Z_][A-Z0-9_]{0,3})\s*\(", critical)
+    require(calls == ["GBAP"] and not re.search(r"\bReturn\b", critical),
+            "Unexpected method call or early return under ECMX")
+
+
+def analyze_odvp(source, ec_scope):
+    """Recognize one unconditional, adjacent Acquire/Store pair in DptfTabl."""
+    mask, nodes = parse_nodes(source)
+    targets = [n for n in nodes if n.kind == "Method" and n.path[-1] == "ODVP"]
+    require(len(targets) == 1 and targets[0].path == ("_SB_", "IETM", "ODVP"),
+            "Need exactly one ODVP at the expected IETM path")
+    node = targets[0]
+    require(node.depth == len(node.parents) and node.args == ["ODVP", "0", "Serialized"],
+            "Unexpected ODVP container or signature")
+    body = mask[node.brace + 1:node.end - 1]
+    path = r"\\(?:[A-Z_][A-Z0-9_]{0,3}\.)+"
+    pattern = (rf"(?P<lock>Acquire\s*\(\s*(?P<ec>{path})ECMX\s*,\s*0xFFFF\s*\))"
+               rf"(?P<gap>\s+)(?P<store>Local0\s*=\s*(?P=ec)GBAP\s*\(\s*\))")
+    pair = re.search(pattern, body)
+    require(pair is not None and resolve(pair["ec"][:-1], ()) == ec_scope,
+            "ODVP must acquire the query ECMX immediately before reading its GBAP")
+    release = re.search(r"Release\s*\(\s*" + re.escape(pair["ec"]) + r"ECMX\s*\)", body)
+    require(release is not None and release.start() > pair.end() and
+            re.findall(r"\b(Acquire|Release|GBAP)\b", body) == ["Acquire", "GBAP", "Release"],
+            "Unexpected locks or battery calls in ODVP")
+    check_calls(body[pair.start():release.start()])
+    for pos in (pair.start(), release.start()):
+        require(body.count("{", 0, pos) == body.count("}", 0, pos), "Conditional ODVP lock")
+    start, end = node.brace + 1 + pair.start(), node.brace + 1 + pair.end()
+    require(source[start:end] == pair[0], "Comments inside ODVP rewrite span")
+    changed = source[node.start:start] + pair["store"] + pair["gap"] + pair["lock"] + source[end:node.end]
+    return node, {node.name: changed}
 
 
 def external_declarations(method, node):
@@ -313,6 +350,8 @@ def compile_methods(source, queries, directory, name, iasl):
     # Keep the firmware's explicit Store/Divide encoding for exact baseline round-trip.
     text = re.sub(r"ODVA\s*=\s*\(\(BDC\s*\*\s*BDV\)\s*/\s*(0x[0-9A-Fa-f]+)\)",
                   r"Store (Divide (Multiply (BDC, BDV), \1, ), ODVA)", text)
+    # iasl folds these two indexed stores into the arithmetic target otherwise.
+    text = re.sub(r"(ODVX \[0x0[4A]\]) = (\([^\n]*\))", r"Store (\2, \1)", text)
     path = directory / (name + ".dsl")
     path.write_text(text)
     run_iasl(iasl, ["-oa", path])
@@ -328,9 +367,14 @@ def single_method(data, name):
 
 def rewrite_table(original, source, directory, iasl):
     validate_table(original)
+    (queries, changed), _ = paired_inputs(source, None, directory, iasl)
+    return rewrite_methods(original, source, directory, iasl, queries, changed)
+
+
+def rewrite_methods(original, source, directory, iasl, queries, changed):
+    signature = original[:4]
+    label = signature.decode("ascii")
     require(struct.unpack_from("<I", original, 24)[0] < 0xFFFFFFFF, "OEM revision cannot be incremented")
-    q08, q09, changed = analyze(source)
-    queries = (q08, q09)
     before = {q.name: source[q.start:q.end] for q in queries}
     baseline, _ = compile_methods(before, queries, directory, "methods-original", iasl)
     compiled, _ = compile_methods(changed, queries, directory, "methods-fixed", iasl)
@@ -357,7 +401,7 @@ def rewrite_table(original, source, directory, iasl):
     struct.pack_into("<I", fixed, 24, revision)
     fixed[9] = 0
     fixed[9] = (-sum(fixed)) & 255
-    validate_table(fixed)
+    validate_table(fixed, signature)
     reverse, delta = bytearray(fixed), 0
     mapped = []
     for a, b, data in edits:
@@ -372,7 +416,7 @@ def rewrite_table(original, source, directory, iasl):
         expected = expected[:q.start] + changed[q.name] + expected[q.end:]
     expected = re.sub(r'(DefinitionBlock\s*\([^\n]*,\s*)0x[0-9A-Fa-f]+(\))',
                       lambda m: m[1] + f"0x{revision:08X}" + m[2], expected, count=1)
-    actual = disassemble(fixed, directory, "DSDT-fixed", iasl)
+    actual = disassemble(fixed, directory, label + "-fixed", iasl)
     require(expected[expected.index("DefinitionBlock"): ] == actual[actual.index("DefinitionBlock"): ],
             "Whole-table disassembly differs from the intended change; no override produced")
     manifest = {"format_version": 1, "experimental": True, "hardware_tested": False,
@@ -384,18 +428,53 @@ def rewrite_table(original, source, directory, iasl):
                 "full_disassembly_verified": True}
     diff = "".join(difflib.unified_diff(source[source.index("DefinitionBlock"):].splitlines(True),
                                     expected[expected.index("DefinitionBlock"):].splitlines(True),
-                                    fromfile="original/DSDT.dsl", tofile="fixed/DSDT.dsl"))
+                                    fromfile=f"original/{label}.dsl", tofile=f"fixed/{label}.dsl"))
     return bytes(fixed), manifest, diff
 
 
-def make_cpio(table):
+def paired_inputs(source, ssdt, directory, iasl):
+    q08, q09, edits = analyze(source)
+    dsdt = ((q08, q09), edits)
+    calls_odvp = bool(re.search(r"\bODVP\b", mask_noncode(source)))
+    require(calls_odvp == (ssdt is not None),
+            "DSDT references ODVP: supply its DptfTabl with --ssdt" if calls_odvp
+            else "No ODVP dependency in this DSDT")
+    if ssdt is None:
+        return dsdt, None
+    validate_table(ssdt, b"SSDT")
+    require(ssdt[10:24] == b"DptfTbDptfTabl", "Expected DptfTb / DptfTabl SSDT")
+    for q in (q08, q09):
+        body = mask_noncode(source[q.brace:q.end])
+        calls = list(re.finditer(r"([\\^]*(?:[A-Z_][A-Z0-9_]{0,3}\.)*ODVP)\s*\(\s*\)", body))
+        require(len(calls) == 1 and calls[0].start() > body.index("Release") and
+                resolve(calls[0][1], q.path) == ("_SB_", "IETM", "ODVP"),
+                "Expected one post-release call to the same IETM.ODVP in each query")
+    dptf = disassemble(ssdt, directory, "SSDT", iasl)
+    node, changed = analyze_odvp(dptf, q08.path[:-1])
+    return dsdt, (dptf, node, changed)
+
+
+def verify_odvp_swap(original, fixed, ec_scope):
+    """Only the two complete AML instructions and header revision/checksum may differ."""
+    require(2 < len(ec_scope) < 255, "Expected an absolute EC MultiName")
+    prefix = b"\\/" + bytes([len(ec_scope) + 1]) + "".join(ec_scope).encode("ascii")
+    acquire = b"\x5b\x23" + prefix + b"ECMX\xff\xff"
+    store = b"\x70" + prefix + b"GBAP\x60"
+    require(original[36:].count(acquire + store) == 1 and
+            original[36:].replace(acquire + store, store + acquire) == fixed[36:],
+            "Expected an exact ODVP instruction swap")
+
+
+def make_cpio(table, ssdt=None):
     """Deterministic root-owned newc archive; no external archive utility needed."""
     output = bytearray()
     entries = [("kernel", b"", stat.S_IFDIR | 0o755),
                ("kernel/firmware", b"", stat.S_IFDIR | 0o755),
                ("kernel/firmware/acpi", b"", stat.S_IFDIR | 0o755),
-               ("kernel/firmware/acpi/DSDT.aml", table, stat.S_IFREG | 0o644),
-               ("TRAILER!!!", b"", 0)]
+               ("kernel/firmware/acpi/DSDT.aml", table, stat.S_IFREG | 0o644)]
+    if ssdt is not None:
+        entries.append(("kernel/firmware/acpi/SSDT.aml", ssdt, stat.S_IFREG | 0o644))
+    entries.append(("TRAILER!!!", b"", 0))
     for ino, (name, data, mode) in enumerate(entries):
         fields = (ino, mode, 0, 0, 2 if stat.S_ISDIR(mode) else 1, 0, len(data), 0, 0, 0, 0, len(name) + 1, 0)
         output += b"070701" + "".join(f"{x:08x}" for x in fields).encode()
@@ -414,6 +493,7 @@ def main(argv=None):
     for name in ("inspect", "build", "verify"):
         sub = commands.add_parser(name)
         sub.add_argument("--input", required=True, type=Path, help="A single raw DSDT .aml file")
+        sub.add_argument("--ssdt", type=Path, help="Matching raw DptfTb / DptfTabl SSDT with ODVP")
         if name == "build":
             sub.add_argument("--output", required=True, type=Path, help="New private output directory; must not exist")
         if name == "verify":
@@ -422,10 +502,19 @@ def main(argv=None):
     try:
         original = args.input.read_bytes()
         validate_table(original)
+        ssdt = args.ssdt.read_bytes() if args.ssdt else None
         if args.command == "verify":
             manifest = json.loads(args.manifest.read_text())
-            require(manifest.get("format_version") == 1 and sha(original) == manifest.get("fixed_sha256"), "Corrected table is not active or manifest does not match")
-            print("Exact corrected table verified; hardware behavior still requires testing.")
+            require(isinstance(manifest, dict), "Malformed manifest")
+            paired = manifest.get("format_version") == 2
+            require(manifest.get("format_version") in (1, 2) and paired == ("ssdt" in manifest)
+                    and paired == (ssdt is not None), "Table set does not match manifest. Paired builds require --ssdt")
+            require(sha(original) == manifest.get("fixed_sha256"), "DSDT does not match manifest")
+            if paired:
+                validate_table(ssdt, b"SSDT")
+                require(isinstance(manifest["ssdt"], dict) and sha(ssdt) == manifest["ssdt"].get("fixed_sha256"), "SSDT does not match manifest")
+            print("Verified DSDT and SSDT." if paired else "Verified DSDT only. ODVP was not verified.")
+            print("Hardware behavior still requires testing.")
             return 0
         iasl = shutil.which(args.iasl)
         require(iasl is not None, "Install ACPICA iasl (acpica-tools on Debian/Ubuntu; acpica on Arch)")
@@ -434,21 +523,33 @@ def main(argv=None):
         with tempfile.TemporaryDirectory(prefix="acpi-lock-order-") as tmp:
             directory = Path(tmp)
             source = disassemble(original, directory, "DSDT", iasl)
+            (queries, edits), companion = paired_inputs(source, ssdt, directory, iasl)
             if args.command == "inspect":
-                q08, q09, _ = analyze(source)
+                methods = [*queries, companion[1]] if companion else queries
                 print(json.dumps({"recognized": True, "original_sha256": sha(original),
-                                  "scope": path_text(q08.path[:-1]), "methods": [path_text(q.path) for q in (q08, q09)],
+                                  "ssdt_sha256": sha(ssdt) if ssdt else None,
+                                  "scope": path_text(queries[0].path[:-1]), "methods": [path_text(q.path) for q in methods],
                                   "build_validation_required": True}, indent=2))
                 return 0
-            fixed, manifest, diff = rewrite_table(original, source, directory, iasl)
-            archive = make_cpio(fixed)
+            fixed, manifest, diff = rewrite_methods(original, source, directory, iasl, queries, edits)
+            fixed_ssdt = None
+            if companion:
+                dptf, node, changed = companion
+                fixed_ssdt, info, changes = rewrite_methods(ssdt, dptf, directory, iasl, (node,), changed)
+                verify_odvp_swap(ssdt, fixed_ssdt, queries[0].path[:-1])
+                manifest.update(format_version=2, ssdt=info)
+                diff += changes
+            archive = make_cpio(fixed, fixed_ssdt)
             manifest["archive_sha256"] = sha(archive)
             manifest["archive_blake2b"] = hashlib.blake2b(archive).hexdigest()
             manifest["iasl_version"] = run_iasl(iasl, ["-v"]).strip()
             args.output.mkdir(mode=0o700, parents=True)
-            for name, data in (("DSDT-fixed.aml", fixed), ("acpi-lock-order.cpio", archive),
-                               ("manifest.json", (json.dumps(manifest, indent=2) + "\n").encode()),
-                               ("changes.patch", diff.encode())):
+            outputs = {"DSDT-fixed.aml": fixed, "acpi-lock-order.cpio": archive,
+                       "manifest.json": (json.dumps(manifest, indent=2) + "\n").encode(),
+                       "changes.patch": diff.encode()}
+            if fixed_ssdt is not None:
+                outputs["SSDT-fixed.aml"] = fixed_ssdt
+            for name, data in outputs.items():
                 path = args.output / name
                 path.write_bytes(data)
                 path.chmod(0o600)

@@ -2,13 +2,13 @@
 
 An ACPI override changes firmware code executed inside the kernel. The builder validates the transformation offline; physical-machine behavior still needs testing. Start with a separate menu entry, a known normal entry and saved work.
 
-The [Linux kernel documents initrd table overrides](https://cdn.kernel.org/doc/html/latest/admin-guide/acpi/initrd_table_override.html). The generated uncompressed archive must precede the normal initramfs. Do not replace the normal initramfs or load a table built for another machine.
+The Linux kernel documents initrd table overrides at https://docs.kernel.org/admin-guide/acpi/initrd_table_override.html. The generated uncompressed archive must precede the normal initramfs. Do not replace the normal initramfs or load a table built for another machine.
 
 ## Before the test
 
 1. Confirm that you can select the normal entry at boot. Keep a recovery USB available if you normally rely on an unattended boot.
 2. Record your model and BIOS version locally. Rebuild after a firmware change; do not reuse an older override.
-3. Review `changes.patch` and `manifest.json`. Both query handlers should evaluate `GBAP` before acquiring `ECMX`; `GBAP` must remain serialized.
+3. Review `changes.patch` and `manifest.json`. For a paired build, check that the SSDT identity is unique and the only method edit there is the two-instruction swap in `ODVP`. Both query handlers and the paired `ODVP` should evaluate `GBAP` before acquiring `ECMX`; `GBAP` must remain serialized.
 4. Confirm `CONFIG_ACPI_TABLE_UPGRADE=y` and that your security configuration allows overrides. Do not weaken security controls just to try this tool.
 5. Add only a test entry. Do not change the default, kernel command line, root/encryption arguments or normal kernel/initramfs pairing.
 
@@ -33,7 +33,7 @@ Use a custom test entry based on your existing working Linux entry. The initrd l
 
 ## After boot
 
-First verify the active DSDT against the local manifest using the command in the README. If it does not match, stop: the override was not loaded as intended. Review the boot log for table-upgrade messages and ACPI errors.
+Verify every active table against the manifest using the instructions at https://github.com/1337isnot1337/hp-acpi-lock-order-fix#test-boot-and-rollback. For a paired build, expect upgrade messages for both DSDT and DptfTabl. Stop on a missing table, duplicate identity, hash mismatch or new ACPI error. The SSDT number can change between boots.
 
 Then check, in order:
 
@@ -43,7 +43,7 @@ Then check, in order:
 4. One controlled suspend/resume cycle, then additional cycles if the first is clean.
 5. Normal use long enough to cover the machine's previous recurrence interval.
 
-Stop if readings are wrong, new ACPI errors appear, temperature/fan behavior changes or tasks become stuck. Do not use a series of timed battery reads to probe an already-deadlocked machine: uninterruptible readers can accumulate even after their timeout wrappers exit.
+Stop if readings are wrong, new ACPI errors appear, temperature/fan behavior changes or tasks become stuck. Do not use a series of timed battery reads to probe an already-deadlocked machine because uninterruptible readers can accumulate even after their timeout wrappers exit.
 
 ## Rollback
 
