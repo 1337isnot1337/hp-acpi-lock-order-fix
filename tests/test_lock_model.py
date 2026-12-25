@@ -9,8 +9,8 @@ def query(n,fixed):
     return pw+(gb+pw if n==8 else ())+tail
 
 def explore(programs):
-    first=(tuple(0 for _ in programs),(None,None,None,None),(0,0,0,0))
-    order={'G':0,'B':1,'E':2,'O':3}
+    order = {lock: i for i, lock in enumerate("GBEOR")}
+    first = ((0,) * len(programs), (None,) * len(order), (0,) * len(order))
     seen={first}; pending=deque([first]); deadlocks=0; completed=0; witness=None
     while pending:
         state=pending.popleft(); pcs,owners,depths=state; successors=[]
@@ -55,3 +55,17 @@ class LockModelTests(unittest.TestCase):
                     result = explore([query(n, True) + odvp, other])
                     self.assertGreater(result["completed"], 0)
                     self.assertEqual(result["deadlocks"] == 0, fixed)
+
+    def test_reader_called_with_and_without_ecmx(self):
+        # R denotes either reader's implicit method mutex. Only GFVE has a
+        # known independent second entry in the firmware under review.
+        take, drop = (('a', 'E'),), (('r', 'E'),)
+        for serialized in (True, False):
+            read = take + drop
+            if serialized:
+                read = (('a', 'R'),) + read + (('r', 'R'),)
+            nested = take + read + drop
+            mixed = explore([nested, read])
+            self.assertEqual(bool(mixed["deadlocks"]), serialized)
+            self.assertGreater(mixed["completed"], 0)
+            self.assertEqual(explore([nested, nested])["deadlocks"], 0)
