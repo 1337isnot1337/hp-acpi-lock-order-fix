@@ -27,5 +27,22 @@
   "host_specific_charging_start_end_tested": false,
   "host_specific_suspend_resume_tested": true,
   "host_specific_suspend_resume_cycles": 1,
-  "host_specific_suspend_mode": "s2idle"
+  "host_specific_suspend_mode": "s2idle",
+  "paired_update": {
+    "date": "2026-12-25",
+    "query_only_recurrence_confirmed": true,
+    "observed_stack": [
+      "_Q09",
+      "ODVP",
+      "GBAP (waiting)"
+    ],
+    "dsdt_input": "Reconstructed by reversing the two prior query edits in the active override",
+    "ssdt_oem_table_id": "DptfTabl",
+    "ssdt_body_exact_swap": true,
+    "ssdt_bytes": 21452,
+    "whole_disassemblies_verified": 2,
+    "sequential_cases_per_version": 256,
+    "hardware_boot_tested": false,
+    "long_term_prevention_established": false
+  }
 }

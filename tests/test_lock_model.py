@@ -9,8 +9,8 @@ def query(n,fixed):
     return pw+(gb+pw if n==8 else ())+tail
 
 def explore(programs):
-    first=(tuple(0 for _ in programs),(None,None,None),(0,0,0))
-    order={'G':0,'B':1,'E':2}
+    first=(tuple(0 for _ in programs),(None,None,None,None),(0,0,0,0))
+    order={'G':0,'B':1,'E':2,'O':3}
     seen={first}; pending=deque([first]); deadlocks=0; completed=0; witness=None
     while pending:
         state=pending.popleft(); pcs,owners,depths=state; successors=[]
@@ -44,3 +44,14 @@ class LockModelTests(unittest.TestCase):
                     if fixed or names==(9,9): self.assertEqual(result["deadlocks"],0)
                     else: self.assertGreater(result["deadlocks"],0)
                     self.assertGreater(result["completed"],0)
+
+    def test_indirect_odvp_cycle_after_query_only_fix(self):
+        # ODVP serializes on O. The query has already dropped E on entry.
+        for fixed in (False, True):
+            body = gb + (('a', 'E'), ('r', 'E')) if fixed else (('a', 'E'),) + gb + (('r', 'E'),)
+            odvp = (('a', 'O'),) + body + (('r', 'O'),)
+            for n in (8, 9):
+                for other in (gb, query(8, True) + odvp, query(9, True) + odvp):
+                    result = explore([query(n, True) + odvp, other])
+                    self.assertGreater(result["completed"], 0)
+                    self.assertEqual(result["deadlocks"] == 0, fixed)
